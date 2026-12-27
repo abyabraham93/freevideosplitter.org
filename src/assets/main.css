@@ -200,7 +200,7 @@ video {
   position: relative;
   background: #e6ebff;
   height: 64px;
-  margin: 10px 0 22px;
+  margin: 26px 0 42px;
 }
 .timeline img {
   width: 6.25%;
@@ -233,27 +233,85 @@ video {
   background: white;
   border: 2px solid var(--blue);
 }
-.marker {
+
+.timeline button {
   position: absolute;
   transform: translateX(-50%);
-  top: -6px;
-  background: #ffda68;
-  color: #16182a;
-  border: 0;
   padding: 0;
-  width: 22px;
-  height: 22px;
-  line-height: 1;
+  border: 0;
+  border-radius: 50%;
+  transition: none;
+  touch-action: none;
+  user-select: none;
+  color: white;
 }
-.marker:after {
-  content: '';
-  display: block;
+.cut {
   position: absolute;
-  left: 9px;
-  width: 4px;
-  height: 50px;
-  top: 21px;
-  background: #ffda68;
+  top: 0;
+  height: 100%;
+  --red: #df243c;
+}
+.cut:focus-within,
+.cut:hover {
+  z-index: 1;
+}
+.timeline .marker,
+.timeline .marker:hover:enabled {
+  width: 20px;
+  height: 100%;
+  background: transparent;
+  cursor: ew-resize;
+}
+.marker::before {
+  content: '';
+  position: absolute;
+  inset: 0 8px;
+  background: var(--red);
+  box-shadow: 0 0 0 1px #ffffff90;
+}
+.timeline .remove {
+  background: var(--red);
+  top: -22px;
+  width: 24px;
+  height: 24px;
+  font-size: 19px;
+  line-height: 1;
+  box-shadow: 0 0 0 2px white;
+}
+.timeline .remove:hover:enabled {
+  background: #b21027;
+}
+.timeline .scissors {
+  top: 100%;
+  background: var(--blue);
+  width: 32px;
+  height: 32px;
+  box-shadow:
+    0 0 0 2px white,
+    0 3px 8px #22376c40;
+}
+.scissors svg {
+  width: 26px;
+  display: block;
+  margin: auto;
+  pointer-events: none;
+}
+.timeline .scissors:hover:enabled {
+  background: #1936c0;
+}
+.timeline .scissors[aria-disabled='true'] {
+  background: #6777ac;
+  cursor: ew-resize;
+}
+.play {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-width: 100px;
+}
+.play svg {
+  width: 14px;
 }
 .tools {
   flex-wrap: wrap;

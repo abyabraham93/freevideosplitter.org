@@ -5,6 +5,10 @@ import { createFFmpeg, fetchFile } from '@ffmpeg/ffmpeg'
 const file = ref(null)
 const url = ref('')
 const player = ref(null)
+const playing = ref(false)
+const timeline = ref(null)
+let gesture
+let animation
 const duration = ref(0)
 const time = ref(0)
 const cuts = ref([])
@@ -24,6 +28,8 @@ function clearResults() {
 }
 
 function reset() {
+  stopTracking()
+  gesture = null
   clearResults()
   if (decoder) {
     decoder.onseeked = decoder.onloadedmetadata = null
@@ -53,11 +59,13 @@ function drop(event) {
   if (!url.value) openFile(event.dataTransfer.files)
 }
 onMounted(() => {
+  window.addEventListener('keydown', onSpace, true)
   window.addEventListener('dragover', dragOver)
   window.addEventListener('dragleave', leave)
   window.addEventListener('drop', drop)
 })
 onUnmounted(() => {
+  window.removeEventListener('keydown', onSpace, true)
   window.removeEventListener('dragover', dragOver)
   window.removeEventListener('dragleave', leave)
   window.removeEventListener('drop', drop)
@@ -124,6 +132,80 @@ function clock(seconds) {
   )
 }
 
+function togglePlayback() {
+  if (player.value.paused) player.value.play()
+  else player.value.pause()
+}
+
+function onSpace(event) {
+  if (
+    !duration.value ||
+    event.code !== 'Space' ||
+    event.altKey ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.target.matches('input:not([type=range]), textarea, [contenteditable]')
+  )
+    return
+  event.preventDefault()
+  event.stopPropagation()
+  if (!event.repeat) togglePlayback()
+}
+
+function trackPlayback() {
+  playing.value = true
+  time.value = player.value.currentTime
+  animation = requestAnimationFrame(trackPlayback)
+}
+
+function stopTracking() {
+  cancelAnimationFrame(animation)
+  playing.value = false
+}
+
+function addCut() {
+  if (busy.value) return
+  time.value = player.value.currentTime
+  if (canCut.value) changeCuts([...cuts.value, time.value].sort((a, b) => a - b))
+}
+
+// A press on the scissors can turn into a scrub without adding a cut.
+function startDrag(event, index = null) {
+  if (!event.isPrimary || event.button !== 0 || gesture) return
+  event.currentTarget.setPointerCapture(event.pointerId)
+  const start = index === null ? player.value.currentTime : cuts.value[index]
+  gesture = { id: event.pointerId, x: event.clientX, start, index, moved: false }
+  seekTo(start)
+}
+
+function moveDrag(event) {
+  if (gesture?.id !== event.pointerId) return
+  const { x, start, index } = gesture
+  const dx = event.clientX - x
+  if (!gesture.moved && Math.abs(dx) < 4) return
+  gesture.moved = true
+  const target = start + (dx / timeline.value.clientWidth) * duration.value
+  if (index === null) {
+    seekTo(Math.max(0, Math.min(duration.value, target)))
+    return
+  }
+  if (busy.value) return
+  const min = (cuts.value[index - 1] ?? 0) + 0.1
+  const max = (cuts.value[index + 1] ?? duration.value) - 0.1
+  const next = Math.max(min, Math.min(max, target))
+  if (next !== cuts.value[index]) {
+    clearResults()
+    cuts.value[index] = next
+    seekTo(next)
+  }
+}
+
+function finishDrag(event) {
+  if (gesture?.id !== event.pointerId) return
+  if (event.type === 'pointerup' && gesture.index === null && !gesture.moved) addCut()
+  gesture = null
+}
+
 function seekTo(seconds) {
   player.value.pause()
   player.value.currentTime = time.value = seconds
@@ -146,7 +228,14 @@ function autoSplit() {
     error.value = 'Enter a whole number of seconds shorter than the video.'
     return
   }
-  changeCuts(Array.from({ length: Math.ceil(duration.value / step) - 1 }, (_, i) => (i + 1) * step))
+  const points = Array.from(
+    { length: Math.ceil(duration.value / step) - 1 },
+    (_, i) => (i + 1) * step,
+  )
+  const added = points.filter(
+    (t) => duration.value - t >= 0.1 && cuts.value.every((cut) => Math.abs(cut - t) >= 0.1),
+  )
+  if (added.length) changeCuts([...cuts.value, ...added].sort((a, b) => a - b))
 }
 
 const clips = computed(() =>
@@ -246,6 +335,8 @@ async function generate() {
       :src="url"
       controls
       playsinline
+      @play="trackPlayback"
+      @pause="stopTracking"
       @loadedmetadata="ready"
       @error="unsupported"
       @timeupdate="time = $event.target.currentTime"
@@ -255,7 +346,7 @@ async function generate() {
         <span>{{ clock(time) }}</span
         >{{ clock(duration) }}
       </div>
-      <div class="timeline">
+      <div ref="timeline" class="timeline">
         <img v-for="(frame, i) in frames" :key="i" :src="frame" alt="" />
         <input
           type="range"
@@ -265,27 +356,56 @@ async function generate() {
           :value="time"
           @input="seekTo($event.target.valueAsNumber)"
         />
-        <button
-          v-for="cut in cuts"
-          :key="cut"
-          class="marker"
-          :disabled="!!busy"
+        <div
+          v-for="(cut, i) in cuts"
+          :key="i"
+          class="cut"
           :style="{ left: (cut / duration) * 100 + '%' }"
-          :title="'Remove cut at ' + clock(cut)"
-          @click="changeCuts(cuts.filter((t) => t !== cut))"
         >
-          ×
+          <button
+            class="marker"
+            :disabled="!!busy"
+            :title="'Jump to ' + clock(cut) + ' or drag to move'"
+            @pointerdown="startDrag($event, i)"
+            @pointermove="moveDrag"
+            @lostpointercapture="finishDrag"
+            @pointerup="finishDrag"
+            @click="seekTo(cuts[i])"
+          ></button>
+          <button
+            class="remove"
+            :disabled="!!busy"
+            :title="'Remove cut at ' + clock(cut)"
+            @click="changeCuts(cuts.filter((t) => t !== cut))"
+          >
+            ×
+          </button>
+        </div>
+        <button
+          class="scissors"
+          title="Split here"
+          :aria-disabled="!!busy || !canCut"
+          :style="{ left: (time / duration) * 100 + '%' }"
+          @pointerdown="startDrag($event)"
+          @pointermove="moveDrag"
+          @pointerup="finishDrag"
+          @lostpointercapture="finishDrag"
+          @click="!$event.detail && addCut()"
+        >
+          <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.6">
+            <circle cx="9" cy="9" r="3.4" />
+            <circle cx="9" cy="23" r="3.4" />
+            <path d="M12 11 25 24M12 21 25 8" stroke-linecap="round" />
+          </svg>
         </button>
       </div>
       <div class="tools">
-        <button
-          class="primary"
-          :disabled="!!busy || !canCut"
-          @click="changeCuts([...cuts, time].sort((a, b) => a - b))"
-        >
-          Split here
+        <button class="play" title="Play or pause (Space)" @click="togglePlayback">
+          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path :d="playing ? 'M3 2h4v12H3zM9 2h4v12H9z' : 'M3 1L15 8 3 15Z'" /></svg
+          >{{ playing ? 'Pause' : 'Play' }}
         </button>
-        <button v-if="cuts.length" :disabled="!!busy" @click="changeCuts([])">Clear cuts</button>
+        <button class="primary" :disabled="!!busy || !canCut" @click="addCut">Split here</button>
         <form @submit.prevent="autoSplit">
           <label
             >Every
@@ -295,9 +415,7 @@ async function generate() {
           <button :disabled="!!busy">Auto split</button>
         </form>
       </div>
-      <p v-if="!cuts.length">
-        Move along the timeline and select “Split here”, or split at regular intervals.
-      </p>
+      <p v-if="!cuts.length">Drag along the timeline and tap the scissors to cut.</p>
       <template v-else>
         <div class="row summary">
           <strong>{{ clips.length }} clips</strong>
