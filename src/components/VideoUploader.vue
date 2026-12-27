@@ -1,1538 +1,324 @@
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { createFFmpeg, fetchFile } from '@ffmpeg/ffmpeg'
 
-const videoFile = ref(null)
-const videoUrl = ref('')
-const videoDuration = ref(0)
-const currentTime = ref(0)
-const videoRef = ref(null)
-const thumbnails = ref([])
-const isPlaying = ref(false)
-const isDragging = ref(false)
-const splitPoints = ref([])
-const isGenerating = ref(false)
-const clipStatus = ref(new Map())
-const ffmpeg = ref(null)
-const isFFmpegReady = ref(false)
-const isFFmpegLoading = ref(false)
-const THUMBNAIL_COUNT = 20
-const autoTrimInterval = ref(30) // Default 30 seconds
+const file = ref(null)
+const url = ref('')
+const player = ref(null)
+const duration = ref(0)
+const time = ref(0)
+const cuts = ref([])
+const interval = ref(30)
+const frames = ref([])
+const dragging = ref(false)
+const error = ref('')
+const busy = ref('')
+const downloads = ref([])
+let decoder
+let engine
 
-onMounted(async () => {
-  try {
-    isFFmpegLoading.value = true
-    ffmpeg.value = createFFmpeg({
-      corePath: '/ffmpeg/ffmpeg-core.js',
-      log: true
-    })
-    await ffmpeg.value.load()
-    isFFmpegReady.value = true
-  } catch (error) {
-    console.error('Failed to load FFmpeg:', error)
-  } finally {
-    isFFmpegLoading.value = false
+function clearResults() {
+  downloads.value.forEach((item) => URL.revokeObjectURL(item.url))
+  downloads.value = []
+  error.value = ''
+}
+
+function reset() {
+  clearResults()
+  if (decoder) {
+    decoder.onseeked = decoder.onloadedmetadata = null
+    decoder.removeAttribute('src')
+    decoder.load()
+    decoder = null
   }
+  URL.revokeObjectURL(url.value)
+  url.value = ''
+  file.value = null
+  duration.value = time.value = 0
+  cuts.value = []
+  frames.value = []
+}
+// Suppress browser navigation even when a file misses the drop area.
+function dragOver(event) {
+  if (!event.dataTransfer.types.includes('Files')) return
+  event.preventDefault()
+  event.dataTransfer.dropEffect = url.value ? 'none' : 'copy'
+  dragging.value = !url.value
+}
+function leave(event) {
+  if (!event.relatedTarget) dragging.value = false
+}
+function drop(event) {
+  event.preventDefault()
+  if (!url.value) openFile(event.dataTransfer.files)
+}
+onMounted(() => {
+  window.addEventListener('dragover', dragOver)
+  window.addEventListener('dragleave', leave)
+  window.addEventListener('drop', drop)
+})
+onUnmounted(() => {
+  window.removeEventListener('dragover', dragOver)
+  window.removeEventListener('dragleave', leave)
+  window.removeEventListener('drop', drop)
+  reset()
 })
 
-const handleFileUpload = (event) => {
-  const file = event.target.files[0]
-  if (file) {
-    videoFile.value = file
-    videoUrl.value = URL.createObjectURL(file)
-  }
-}
-
-const formatTime = (seconds) => {
-  const hrs = Math.floor(seconds / 3600)
-  const mins = Math.floor((seconds % 3600) / 60)
-  const secs = Math.floor(seconds % 60)
-
-  const parts = []
-  if (hrs > 0) parts.push(String(hrs).padStart(2, '0'))
-  parts.push(String(mins).padStart(2, '0'))
-  parts.push(String(secs).padStart(2, '0'))
-
-  return parts.join(':')
-}
-
-const generateThumbnail = async (time) => {
-  return new Promise((resolve) => {
-    const video = videoRef.value
-    video.currentTime = time
-
-    video.addEventListener('seeked', function onSeeked() {
-      const canvas = document.createElement('canvas')
-      canvas.width = 160  // Thumbnail width
-      canvas.height = 90  // 16:9 aspect ratio
-
-      const ctx = canvas.getContext('2d')
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
-
-      const thumbnail = canvas.toDataURL('image/jpeg', 0.7)
-      video.removeEventListener('seeked', onSeeked)
-      resolve(thumbnail)
-    }, { once: true })
-  })
-}
-
-const generateThumbnails = async () => {
-  const duration = videoDuration.value
-  const interval = duration / THUMBNAIL_COUNT
-  const times = Array.from({ length: THUMBNAIL_COUNT }, (_, i) => i * interval)
-
-  thumbnails.value = []
-  for (const time of times) {
-    const thumbnail = await generateThumbnail(time)
-    thumbnails.value.push({ time, src: thumbnail })
-  }
-
-  // Reset video position to start
-  if (videoRef.value) {
-    videoRef.value.currentTime = 0
-    currentTime.value = 0
-  }
-}
-
-const handleVideoMetadata = () => {
-  videoDuration.value = videoRef.value.duration
-  generateThumbnails()
-}
-
-const handleTimeUpdate = () => {
-  currentTime.value = videoRef.value.currentTime
-}
-
-const timelineProgress = computed(() => {
-  return (currentTime.value / videoDuration.value) * 100
-})
-
-const updateTimeFromPosition = (clientX, timeline) => {
-  const rect = timeline.getBoundingClientRect()
-  const x = clientX - rect.left
-  const percentage = Math.max(0, Math.min(1, x / rect.width))
-  const newTime = percentage * videoDuration.value
-
-  if (videoRef.value) {
-    videoRef.value.currentTime = newTime
-    currentTime.value = newTime
-  }
-}
-
-const handleTimelineMousedown = (event) => {
-  // If clicking scissors button or split point, don't update timeline position
-  if (event.target.closest('.scissors-button') || event.target.closest('.split-point')) {
+function openFile(files) {
+  dragging.value = false
+  if (!files.length || busy.value) return
+  const video = files[0]
+  if (
+    files.length !== 1 ||
+    !video.size ||
+    !(video.type.startsWith('video/') || /\.(mp4|m4v|mov|webm|mkv|avi|ogv)$/i.test(video.name))
+  ) {
+    error.value = 'Choose one video file, such as an MP4 or WebM.'
     return
   }
-
-  isDragging.value = true
-  const timeline = event.currentTarget
-  updateTimeFromPosition(event.clientX, timeline)
+  reset()
+  file.value = video
+  url.value = URL.createObjectURL(video)
 }
 
-const handleTimelineMousemove = (event) => {
-  if (isDragging.value) {
-    const timeline = event.currentTarget
-    updateTimeFromPosition(event.clientX, timeline)
+function unsupported() {
+  reset()
+  error.value = 'Your browser can’t play this video. Try an MP4 with H.264 video.'
+}
+
+function ready() {
+  const video = player.value
+  if (!video.videoWidth || !Number.isFinite(video.duration) || video.duration <= 0)
+    return unsupported()
+  duration.value = video.duration
+  // Seek a separate video so building the timeline never moves the preview.
+  decoder = document.createElement('video')
+  decoder.muted = true
+  decoder.playsInline = true
+  const canvas = document.createElement('canvas')
+  canvas.width = 120
+  canvas.height = Math.max(1, Math.round((120 * video.videoHeight) / video.videoWidth))
+  const seek = () => {
+    decoder.currentTime = ((frames.value.length + 0.5) * video.duration) / 16
   }
-}
-
-const handleTimelineMouseup = () => {
-  isDragging.value = false
-}
-
-const handleTimelineMouseleave = () => {
-  if (isDragging.value) {
-    isDragging.value = false
+  decoder.onloadedmetadata = seek
+  decoder.onseeked = () => {
+    canvas.getContext('2d').drawImage(decoder, 0, 0, canvas.width, canvas.height)
+    frames.value.push(canvas.toDataURL('image/jpeg', 0.65))
+    if (frames.value.length < 16) seek()
   }
+  decoder.src = url.value
 }
 
-const togglePlay = () => {
-  if (videoRef.value) {
-    if (isPlaying.value) {
-      videoRef.value.pause()
-    } else {
-      videoRef.value.play()
+function clock(seconds) {
+  const tenths = Math.round(seconds * 10)
+  const pad = (n) => String(n).padStart(2, '0')
+  const hours = Math.floor(tenths / 36000)
+  return (
+    (hours ? hours + ':' : '') +
+    pad(Math.floor(tenths / 600) % 60) +
+    ':' +
+    pad(Math.floor(tenths / 10) % 60) +
+    '.' +
+    (tenths % 10)
+  )
+}
+
+function seekTo(seconds) {
+  player.value.pause()
+  player.value.currentTime = time.value = seconds
+}
+
+const canCut = computed(
+  () =>
+    time.value >= 0.1 &&
+    duration.value - time.value >= 0.1 &&
+    cuts.value.every((cut) => Math.abs(cut - time.value) >= 0.1),
+)
+function changeCuts(points) {
+  clearResults()
+  cuts.value = points
+}
+
+function autoSplit() {
+  const step = interval.value
+  if (!Number.isInteger(step) || step < 1 || step >= duration.value) {
+    error.value = 'Enter a whole number of seconds shorter than the video.'
+    return
+  }
+  changeCuts(Array.from({ length: Math.ceil(duration.value / step) - 1 }, (_, i) => (i + 1) * step))
+}
+
+const clips = computed(() =>
+  [...cuts.value, duration.value].map((end, i) => ({
+    start: cuts.value[i - 1] ?? 0,
+    end,
+  })),
+)
+
+async function generate() {
+  if (busy.value || !cuts.value.length) return
+  player.value.pause()
+  error.value = ''
+  busy.value = 'Preparing editor…'
+  try {
+    if (!window.crossOriginIsolated) {
+      error.value =
+        'This page needs browser isolation to split video. Open the site directly in a recent browser.'
+      return
     }
-    isPlaying.value = !isPlaying.value
-  }
-}
-
-const handleVideoPlay = () => {
-  isPlaying.value = true
-}
-
-const handleVideoPause = () => {
-  isPlaying.value = false
-}
-
-const addSplitPoint = () => {
-  // Don't add duplicate split points
-  if (!splitPoints.value.includes(currentTime.value)) {
-    splitPoints.value.push(currentTime.value)
-    // Sort split points by time
-    splitPoints.value.sort((a, b) => a - b)
-  }
-}
-
-const removeSplitPoint = (time) => {
-  splitPoints.value = splitPoints.value.filter(t => t !== time)
-}
-
-const resetSplitPoints = () => {
-  splitPoints.value = []
-}
-
-const refreshPage = () => {
-  window.location.href = window.location.href
-}
-
-const autoTrim = () => {
-  if (!videoFile.value || !videoDuration.value) return
-
-  // Clear existing split points
-  splitPoints.value = []
-
-  // Add split points at regular intervals
-  let currentTime = autoTrimInterval.value
-  while (currentTime < videoDuration.value) {
-    splitPoints.value.push(currentTime)
-    currentTime += autoTrimInterval.value
-  }
-}
-
-const clips = computed(() => {
-  // Add video end as the last split point
-  const allPoints = [...splitPoints.value, videoDuration.value].sort((a, b) => a - b)
-  const result = []
-  let startTime = 0
-
-  for (let i = 0; i < allPoints.length; i++) {
-    const endTime = allPoints[i]
-    const duration = endTime - startTime
-    result.push({
-      number: i + 1,
-      startTime,
-      endTime,
-      duration,
-      startTimeFormatted: formatTime(startTime),
-      endTimeFormatted: formatTime(endTime),
-      durationFormatted: formatTime(duration)
-    })
-    startTime = endTime // Update startTime for next clip
-  }
-
-  return result
-})
-
-const generateClips = async () => {
-  if (!ffmpeg.value || !videoFile.value || !isFFmpegReady.value) return
-
-  try {
-    Lit.event("generate");
-  } catch (error) {
-    console.error('Error tracking generate event:', error);
-  }
-
-  isGenerating.value = true
-
-  // Initialize status for each clip
-  clips.value.forEach(clip => {
-    clipStatus.value.set(clip.number, {
-      progress: 0,
-      status: 'waiting',
-      error: null
-    })
-  })
-
-  try {
-    // Write input file to FFmpeg's virtual filesystem
-    const inputData = await fetchFile(videoFile.value)
-    ffmpeg.value.FS('writeFile', 'input', inputData)
-
-    // Process clips sequentially
-    for (const clip of clips.value) {
+    if (!engine?.isLoaded()) {
+      engine = createFFmpeg({ corePath: '/ffmpeg/ffmpeg-core.js' })
+      await engine.load()
+    }
+    engine.FS('writeFile', 'input', await fetchFile(file.value))
+    const ext = file.value.name.match(/\.([a-z0-9]+)$/i)?.[1].toLowerCase() || 'mp4'
+    const base = file.value.name.replace(/\.[^.]+$/, '')
+    for (let i = downloads.value.length; i < clips.value.length; i++) {
+      busy.value = 'Splitting ' + (i + 1) + ' of ' + clips.value.length + '…'
+      const { start, end } = clips.value[i]
+      const output = 'clip.' + ext
       try {
-        console.log(`Processing clip ${clip.number}:`, {
-          startTime: clip.startTime,
-          endTime: clip.endTime,
-          duration: clip.endTime - clip.startTime
-        })
-
-        // Update status to processing
-        clipStatus.value.set(clip.number, {
-          progress: 0,
-          status: 'processing',
-          error: null
-        })
-
-        const outputName = `clip_${clip.number}.${videoFile.value.name.split('.').pop()}`
-        const duration = clip.endTime - clip.startTime
-
-        // Run FFmpeg command to extract clip
-        await ffmpeg.value.run(
-          '-ss', clip.startTime.toString(),
-          '-i', 'input',
-          '-t', duration.toString(),
-          '-c', 'copy',
-          outputName
+        await engine.run(
+          '-ss',
+          String(start),
+          '-i',
+          'input',
+          '-t',
+          String(end - start),
+          '-c',
+          'copy',
+          output,
         )
-
-        console.log(`FFmpeg command for clip ${clip.number}:`, [
-          '-ss', clip.startTime.toString(),
-          '-i', 'input',
-          '-t', duration.toString(),
-          '-c', 'copy',
-          outputName
-        ])
-
-        // Read the output file
-        const data = ffmpeg.value.FS('readFile', outputName)
-        const blob = new Blob([data.buffer], { type: videoFile.value.type })
-
-        // Store blob for download
-        clip.blob = blob
-
-        // Mark as complete
-        clipStatus.value.set(clip.number, {
-          progress: 100,
-          status: 'complete',
-          error: null
+        const data = engine.FS('readFile', output)
+        if (!data.length) throw new Error('Empty clip')
+        downloads.value.push({
+          url: URL.createObjectURL(new Blob([data], { type: file.value.type })),
+          name: base + '-' + String(i + 1).padStart(2, '0') + '.' + ext,
         })
-
-        // Clean up output file
-        ffmpeg.value.FS('unlink', outputName)
-      } catch (error) {
-        console.error('Error processing clip:', error)
-        clipStatus.value.set(clip.number, {
-          progress: 0,
-          status: 'error',
-          error: error.message || 'Failed to process clip'
-        })
+      } finally {
+        if (engine.FS('readdir', '/').includes(output)) engine.FS('unlink', output)
       }
     }
-
-    // Clean up input file
-    ffmpeg.value.FS('unlink', 'input')
-  } catch (error) {
-    console.error('Error in generate clips:', error)
+  } catch {
+    error.value = 'Couldn’t split this video. Try again or choose a smaller MP4.'
   } finally {
-    isGenerating.value = false
+    busy.value = ''
+    if (engine?.isLoaded() && engine.FS('readdir', '/').includes('input'))
+      engine.FS('unlink', 'input')
   }
 }
-
-const retryClip = async (clipNumber) => {
-  // Similar to generateClips but for a single clip
-  clipStatus.value.set(clipNumber, {
-    progress: 0,
-    status: 'processing',
-    error: null
-  })
-
-  // Simulate processing for the single clip
-  for (let progress = 0; progress <= 100; progress += 10) {
-    clipStatus.value.set(clipNumber, {
-      progress,
-      status: 'processing',
-      error: null
-    })
-    await new Promise(resolve => setTimeout(resolve, 200))
-  }
-
-  clipStatus.value.set(clipNumber, {
-    progress: 100,
-    status: 'complete',
-    error: null
-  })
-}
-
-const downloadClip = (clip) => {
-  if (!clip.blob) return
-
-  const url = URL.createObjectURL(clip.blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = `clip_${clip.number}_${clip.startTimeFormatted}-${clip.endTimeFormatted}.${videoFile.value.name.split('.').pop()}`
-  document.body.appendChild(a)
-  a.click()
-
-  // Cleanup
-  document.body.removeChild(a)
-  URL.revokeObjectURL(url)
-}
-
-videoRef.value?.addEventListener('play', handleVideoPlay)
-videoRef.value?.addEventListener('pause', handleVideoPause)
 </script>
 
 <template>
-  <div class="video-splitter-container">
-    <h1 class="app-title">FreeVideoSplitter.org</h1>
-    <p class="app-subtitle">Split Video 100% In Your Device (No uploads). No Ads. 100% Free.</p>
-    <div class="video-uploader">
-      <div class="upload-section" v-if="!videoUrl">
-        <input type="file" accept="video/*" @change="handleFileUpload" class="file-input" id="video-upload" />
-        <label for="video-upload" class="upload-label">
-          <svg xmlns="http://www.w3.org/2000/svg" class="upload-icon" viewBox="0 0 24 24" fill="none"
-            stroke="currentColor" stroke-width="2">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-            <polyline points="17 8 12 3 7 8" />
-            <line x1="12" y1="3" x2="12" y2="15" />
-          </svg>
-          Choose a video file
-        </label>
-      </div>
-
-      <div v-if="videoUrl" class="video-container">
-        <div class="video-player">
-          <video ref="videoRef" :src="videoUrl" class="video-element" @loadedmetadata="handleVideoMetadata"
-            @timeupdate="handleTimeUpdate"></video>
-        </div>
-      </div>
+  <section v-if="!url" class="intro">
+    <h1>Split your video<span>.</span></h1>
+    <p>Cut a video into clips right in your browser. Nothing gets uploaded.</p>
+    <label class="drop" :class="{ dragging }">
+      <input type="file" accept="video/*,.mkv,.mov,.avi" @change="openFile($event.target.files)" />
+      <svg class="film" viewBox="0 0 152 100" aria-hidden="true">
+        <defs>
+          <g id="strip">
+            <rect width="61" height="62" rx="7" fill="#2340be" />
+            <path d="M6 6H56M6 56H56" stroke="white" stroke-width="4" stroke-dasharray="5 6" />
+            <rect x="4" y="12" width="53" height="38" rx="2" fill="#a4d9ff" />
+            <circle cx="42" cy="23" r="6" fill="#ffdc67" />
+            <path d="M4 42 21 24 47 50H4" fill="#5376fa" />
+            <path d="M18 50 44 33 57 42V50" fill="#294ee0" />
+          </g>
+        </defs>
+        <use href="#strip" transform="translate(4 22) rotate(-9 30 31)" />
+        <use href="#strip" transform="translate(87 22) rotate(9 30 31)" />
+        <path d="M76 5V95" stroke="#4264ff" stroke-width="2.5" stroke-dasharray="5 5" />
+      </svg>
+      <strong>{{ dragging ? 'Drop to open' : 'Drop a video here' }}</strong>
+      <span class="primary">Choose video</span>
+      <span class="hint">MP4, MOV, WebM and more</span>
+    </label>
+  </section>
+  <section v-else class="editor">
+    <div class="row">
+      <strong class="filename">{{ file.name }}</strong
+      ><button :disabled="!!busy" @click="reset">Change video</button>
     </div>
-
-    <div v-if="videoUrl" class="timeline-container">
-      <div class="timeline-header">
-        <span class="time-label">{{ formatTime(currentTime) }}</span>
-        <span class="time-label total-duration">{{ formatTime(videoDuration) }}</span>
+    <video
+      ref="player"
+      :src="url"
+      controls
+      playsinline
+      @loadedmetadata="ready"
+      @error="unsupported"
+      @timeupdate="time = $event.target.currentTime"
+    ></video>
+    <template v-if="duration">
+      <div class="row times">
+        <span>{{ clock(time) }}</span
+        >{{ clock(duration) }}
       </div>
-      <div class="timeline" @mousedown="handleTimelineMousedown" @mousemove="handleTimelineMousemove"
-        @mouseup="handleTimelineMouseup" @mouseleave="handleTimelineMouseleave">
-        <div class="thumbnails-track">
-          <div v-for="(thumb, index) in thumbnails" :key="index" class="thumbnail" :style="{
-            backgroundImage: `url(${thumb.src})`,
-            left: ((thumb.time / videoDuration) * 100) + '%'
-          }"></div>
-        </div>
-        <div class="timeline-track">
-          <div class="timeline-progress" :style="{ width: timelineProgress + '%' }"></div>
-        </div>
-        <!-- Split points -->
-        <div v-for="(time, index) in splitPoints" :key="'split-' + index" class="split-point"
-          :style="{ left: ((time / videoDuration) * 100) + '%' }" @click.stop="removeSplitPoint(time)"></div>
-        <!-- Playhead and scissors -->
-        <div class="playhead" :style="{ left: timelineProgress + '%' }">
-          <button class="scissors-button" @click.stop="addSplitPoint">
-            <svg class="scissors-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <circle cx="6" cy="6" r="3" />
-              <circle cx="6" cy="18" r="3" />
-              <line x1="20" y1="4" x2="8.12" y2="15.88" />
-              <line x1="14.47" y1="14.48" x2="20" y2="20" />
-              <line x1="8.12" y1="8.12" x2="12" y2="12" />
-            </svg>
+      <div class="timeline">
+        <img v-for="(frame, i) in frames" :key="i" :src="frame" alt="" />
+        <input
+          type="range"
+          aria-label="Video position"
+          :max="duration"
+          step="0.01"
+          :value="time"
+          @input="seekTo($event.target.valueAsNumber)"
+        />
+        <button
+          v-for="cut in cuts"
+          :key="cut"
+          class="marker"
+          :disabled="!!busy"
+          :style="{ left: (cut / duration) * 100 + '%' }"
+          :title="'Remove cut at ' + clock(cut)"
+          @click="changeCuts(cuts.filter((t) => t !== cut))"
+        >
+          ×
+        </button>
+      </div>
+      <div class="tools">
+        <button
+          class="primary"
+          :disabled="!!busy || !canCut"
+          @click="changeCuts([...cuts, time].sort((a, b) => a - b))"
+        >
+          Split here
+        </button>
+        <button v-if="cuts.length" :disabled="!!busy" @click="changeCuts([])">Clear cuts</button>
+        <form @submit.prevent="autoSplit">
+          <label
+            >Every
+            <input v-model.number="interval" type="number" required min="1" :disabled="!!busy" />
+            sec</label
+          >
+          <button :disabled="!!busy">Auto split</button>
+        </form>
+      </div>
+      <p v-if="!cuts.length">
+        Move along the timeline and select “Split here”, or split at regular intervals.
+      </p>
+      <template v-else>
+        <div class="row summary">
+          <strong>{{ clips.length }} clips</strong>
+          <button
+            v-if="downloads.length < clips.length"
+            class="primary"
+            :disabled="!!busy"
+            @click="generate"
+          >
+            {{ busy || (error ? 'Try again' : 'Create clips') }}
           </button>
         </div>
-        <div class="time-markers">
-          <div class="marker" v-for="i in 5" :key="i" :style="{ left: ((i - 1) * 25) + '%' }">
-            {{ formatTime((i - 1) * (videoDuration / 4)) }}
-          </div>
-        </div>
-      </div>
-      <div class="controls">
-        <div class="controls-row">
-          <div class="buttons-group">
-            <button class="play-button" @click="togglePlay">
-              <svg v-if="!isPlaying" class="play-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                stroke-width="2">
-                <polygon points="5 3 19 12 5 21 5 3" fill="currentColor" stroke="none" />
-              </svg>
-              <svg v-else class="play-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <rect x="6" y="4" width="4" height="16" fill="currentColor" stroke="none" />
-                <rect x="14" y="4" width="4" height="16" fill="currentColor" stroke="none" />
-              </svg>
-            </button>
-            <button class="reset-button" @click="resetSplitPoints" :disabled="!splitPoints.length"
-              title="Reset all split points">
-              <img src="/delete.svg" alt="Reset" class="reset-icon">
-            </button>
-            <button class="delete-button" @click="refreshPage" title="Clear all and refresh">
-              <img src="/reset.svg" alt="Clear all" class="delete-icon">
-            </button>
-          </div>
-          <div class="auto-trim-container">
-            <span class="auto-trim-label">Auto Trim Every:</span>
-            <input type="number" v-model="autoTrimInterval" class="auto-trim-input" min="1" max="3600">
-            <span class="auto-trim-unit">seconds</span>
-            <button class="auto-trim-button" @click="autoTrim" :disabled="!videoFile || !videoDuration">
-              Auto Add Split Points
-            </button>
-            <p class="manual-split-note">
-              You can add split points manually by clicking on the timeline too.
-            </p>
-          </div>
-        </div>
-        <div class="controls-row">
-          <button class="generate-clips-button" @click="generateClips"
-            :disabled="clips.length <= 1 || isGenerating || !isFFmpegReady || isFFmpegLoading">
-            <template v-if="isFFmpegLoading">Loading FFmpeg...</template>
-            <template v-else-if="isGenerating">Generating Clips...</template>
-            <template v-else>Generate Clips</template>
+        <div v-for="(clip, i) in clips" :key="i" class="row clip">
+          <button @click="seekTo(clip.start)">
+            {{ i + 1 }}. &nbsp; {{ clock(clip.start) }} – {{ clock(clip.end) }}
           </button>
+          <span>{{ clock(clip.end - clip.start) }}</span>
+          <a v-if="downloads[i]" :href="downloads[i].url" :download="downloads[i].name">Download</a>
         </div>
-      </div>
-
-      <!-- FFmpeg Status -->
-      <div class="ffmpeg-status" :class="{ 'loading': isFFmpegLoading, 'ready': isFFmpegReady }">
-        <div class="status-dot"></div>
-        <span v-if="isFFmpegLoading">Downloading an essential file to split your video (you only have to do this once)</span>
-        <span v-else-if="isFFmpegReady">Essential Files Are Downloaded. Ready to Split Your Video.</span>
-        <span v-else>FFmpeg not loaded</span>
-      </div>
-
-      <!-- Clips Table -->
-      <div class="clips-table" v-if="clips.length > 0">
-        <table>
-          <thead>
-            <tr>
-              <th>Clip</th>
-              <th>Start</th>
-              <th>End</th>
-              <th>Duration</th>
-              <th>Download</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="clip in clips" :key="clip.number">
-              <td>#{{ clip.number }}</td>
-              <td>{{ clip.startTimeFormatted }}</td>
-              <td>{{ clip.endTimeFormatted }}</td>
-              <td>{{ clip.durationFormatted }}</td>
-              <td class="status-cell">
-                <template v-if="clipStatus.get(clip.number)">
-                  <!-- Show progress during processing -->
-                  <div v-if="clipStatus.get(clip.number).status === 'processing'" class="progress-container">
-                    <div class="progress-bar" :style="{ width: clipStatus.get(clip.number).progress + '%' }"></div>
-                    <span class="progress-text">{{ clipStatus.get(clip.number).progress }}%</span>
-                  </div>
-
-                  <!-- Show waiting status -->
-                  <div v-else-if="clipStatus.get(clip.number).status === 'waiting'" class="status-text">
-                    Waiting...
-                  </div>
-
-                  <!-- Show download button when complete -->
-                  <button v-else-if="clipStatus.get(clip.number).status === 'complete'" class="download-button"
-                    @click="downloadClip(clip)">
-                    Download
-                  </button>
-
-                  <!-- Show retry button on error -->
-                  <div v-else-if="clipStatus.get(clip.number).status === 'error'" class="error-container">
-                    <span class="error-text">Error</span>
-                    <button class="retry-button" @click="retryClip(clip.number)">
-                      Retry
-                    </button>
-                  </div>
-                </template>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
-  </div>
-  <footer class="footer">
-    This is an open source project. <a href="https://github.com/abyabraham93/freevideosplitter.org" target="_blank">Get access to 100% Free Source code here</a>
-  </footer>
+      </template>
+    </template>
+  </section>
+  <p v-if="error" role="alert">{{ error }}</p>
 </template>
-
-<style scoped>
-.video-splitter-container {
-  width: 100%;
-  max-width: 1200px;
-  margin: 0 auto;
-  padding: 2rem;
-}
-
-.app-title {
-  text-align: center;
-  font-size: 2rem;
-  font-weight: 600;
-  color: var(--primary-color);
-  margin-bottom: 0.5rem;
-  font-family: monospace;
-}
-
-.app-subtitle {
-  text-align: center;
-  color: var(--text-color);
-  font-size: 1.1rem;
-  margin-bottom: 2rem;
-  opacity: 0.8;
-}
-
-.video-uploader {
-  width: 100%;
-  max-width: 1200px;
-  background: white;
-  border-radius: 16px;
-  box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06);
-  overflow: hidden;
-}
-
-.upload-section {
-  border: 2px dashed #e2e8f0;
-  border-radius: 12px;
-  padding: 3rem;
-  text-align: center;
-  margin: 2rem;
-  background: #f8fafc;
-  transition: all 0.3s ease;
-}
-
-.upload-section:hover {
-  border-color: var(--primary-color);
-  background: #f0f7ff;
-}
-
-.file-input {
-  display: none;
-}
-
-.upload-label {
-  background-color: var(--primary-color);
-  color: white;
-  padding: 1rem 2rem;
-  border-radius: 8px;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
-  font-size: 1rem;
-  font-weight: 500;
-  transition: all 0.2s ease;
-}
-
-.upload-icon {
-  width: 1.5rem;
-  height: 1.5rem;
-}
-
-.upload-label:hover {
-  background-color: #2563eb;
-  transform: translateY(-1px);
-}
-
-.video-container {
-  padding: 2rem;
-}
-
-.video-player {
-  display: flex;
-  justify-content: center;
-  background: #000;
-  border-radius: 12px;
-  overflow: hidden;
-}
-
-.video-element {
-  max-height: 40vh;
-  width: auto;
-  display: block;
-}
-
-.timeline-container {
-  width: 100%;
-  padding: 2rem;
-  background: white;
-  border-radius: 0;
-  min-height: 120px;
-  box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06);
-  margin-top: 3rem;
-}
-
-.timeline {
-  width: 100%;
-  max-width: 1920px;
-  margin: 0 auto;
-  position: relative;
-  padding: 1rem 0;
-  cursor: pointer;
-  user-select: none;
-}
-
-.timeline-header {
-  display: flex;
-  justify-content: space-between;
-  margin-bottom: 1rem;
-  max-width: 1920px;
-  margin: 0 auto 1rem;
-  padding: 0 1rem;
-}
-
-.time-label {
-  font-family: monospace;
-  font-size: 1.1rem;
-  color: #64748b;
-  font-weight: 500;
-}
-
-.total-duration {
-  color: #94a3b8;
-}
-
-.thumbnails-track {
-  width: 100%;
-  height: 60px;
-  background: #0f172a;
-  border-radius: 4px;
-  position: relative;
-  overflow: hidden;
-  margin-bottom: 4px;
-}
-
-.thumbnail {
-  position: absolute;
-  width: 106px;
-  /* 16:9 aspect ratio of our thumbnails */
-  height: 60px;
-  background-size: cover;
-  background-position: center;
-  transform: translateX(-53px);
-  /* Half the width to center */
-  border-right: 1px solid rgba(255, 255, 255, 0.1);
-}
-
-.timeline-track {
-  width: 100%;
-  height: 4px;
-  background: #e2e8f0;
-  border-radius: 2px;
-  position: relative;
-  overflow: hidden;
-}
-
-.timeline-progress {
-  position: absolute;
-  left: 0;
-  top: 0;
-  height: 100%;
-  background: var(--primary-color);
-  transition: width 0.1s linear;
-}
-
-.playhead {
-  position: absolute;
-  width: 4px;
-  height: calc(80% - 20px);
-  background: var(--primary-color);
-  top: 10%;
-  transform: translateX(-50%);
-  box-shadow: 0 0 8px rgba(59, 130, 246, 0.4);
-  pointer-events: none;
-  z-index: 10;
-}
-
-.scissors-button {
-  position: absolute;
-  right: -24px;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 24px;
-  height: 24px;
-  background: white;
-  border: none;
-  border-radius: 50%;
-  cursor: pointer;
-  padding: 4px;
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
-  pointer-events: auto;
-  transition: all 0.2s ease;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.scissors-button:hover {
-  transform: translateY(-50%) scale(1.1);
-  box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
-}
-
-.scissors-icon {
-  width: 16px;
-  height: 16px;
-  color: #64748b;
-}
-
-.split-point {
-  position: absolute;
-  width: 4px;
-  height: calc(100% - 20px);
-  background: #ef4444;
-  top: 0;
-  transform: translateX(-50%);
-  z-index: 5;
-  cursor: pointer;
-  box-shadow: 0 0 8px rgba(239, 68, 68, 0.2);
-}
-
-.split-point::after {
-  content: '×';
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  color: white;
-  font-size: 14px;
-  font-weight: bold;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
-  pointer-events: none;
-  background: #ef4444;
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
-}
-
-.split-point:hover {
-  width: 6px;
-  background: #dc2626;
-  box-shadow: 0 0 12px rgba(239, 68, 68, 0.4);
-}
-
-.split-point:hover::after {
-  background: #dc2626;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
-}
-
-.time-markers {
-  position: relative;
-  margin-top: 0.5rem;
-  height: 20px;
-}
-
-.marker {
-  position: absolute;
-  transform: translateX(-50%);
-  font-family: monospace;
-  font-size: 0.8rem;
-  color: #64748b;
-  white-space: nowrap;
-}
-
-.marker::before {
-  content: '';
-  position: absolute;
-  top: -10px;
-  left: 50%;
-  transform: translateX(-50%);
-  width: 1px;
-  height: 6px;
-  background: #cbd5e1;
-}
-
-.controls {
-  display: flex;
-  flex-direction: column;
-  gap: 1rem;
-  margin: 1rem 0;
-}
-
-.controls-row {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 1rem;
-}
-
-.buttons-group {
-  display: flex;
-  gap: 0.5rem;
-  align-items: center;
-  justify-content: center;
-  width: 100%;
-  margin-bottom: 0.5rem;
-}
-
-.controls-row .play-button,
-.controls-row .reset-button {
-  flex-shrink: 0;
-}
-
-.auto-trim-container {
-  display: flex;
-  align-items: center;
-  gap: 1rem;
-  background: #ffffff;
-  padding: 1.25rem 1.5rem;
-  border-radius: 12px;
-  border: 1px solid #e2e8f0;
-  flex-wrap: wrap;
-  justify-content: center;
-  width: 100%;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
-}
-
-.auto-trim-label {
-  color: #1e293b;
-  font-size: 0.95rem;
-  font-weight: 500;
-  white-space: nowrap;
-}
-
-.auto-trim-input {
-  width: 70px;
-  padding: 0.5rem;
-  border: 1px solid #e2e8f0;
-  border-radius: 8px;
-  font-size: 0.95rem;
-  text-align: center;
-  background: #f8fafc;
-  transition: all 0.2s ease;
-}
-
-.auto-trim-input:focus {
-  outline: none;
-  border-color: #3b82f6;
-  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.1);
-}
-
-.auto-trim-unit {
-  color: #64748b;
-  font-size: 0.95rem;
-}
-
-.auto-trim-button {
-  background-color: #3b82f6;
-  color: white;
-  border: none;
-  padding: 0.5rem 1.25rem;
-  border-radius: 8px;
-  font-weight: 500;
-  font-size: 0.95rem;
-  cursor: pointer;
-  transition: all 0.2s ease;
-  white-space: nowrap;
-}
-
-.auto-trim-button:hover {
-  background-color: #2563eb;
-  transform: translateY(-1px);
-}
-
-.auto-trim-button:disabled {
-  background-color: #94a3b8;
-  cursor: not-allowed;
-  transform: none;
-}
-
-.manual-split-note {
-  color: #64748b;
-  font-size: 0.9rem;
-  font-style: italic;
-  margin: 0.5rem 0 0;
-  text-align: center;
-  width: 100%;
-}
-
-@media (max-width: 768px) {
-  .auto-trim-container {
-    padding: 1rem;
-    gap: 0.75rem;
-    border-radius: 8px;
-  }
-
-  .auto-trim-button {
-    width: 100%;
-    padding: 0.75rem;
-  }
-
-  .generate-clips-button {
-    width: 100%;
-    padding: 1rem;
-    font-size: 1.1rem;
-    margin: 0.5rem 0;
-    min-height: 56px;
-  }
-
-  .controls-row:last-child {
-    width: 100%;
-    padding: 0 1rem;
-  }
-}
-
-.play-button,
-.reset-button,
-.delete-button {
-  background-color: var(--primary-color);
-  color: white;
-  width: 48px;
-  height: 48px;
-  border-radius: 50%;
-  border: none;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: all 0.2s ease;
-  box-shadow: 0 2px 4px rgba(59, 130, 246, 0.2);
-}
-
-.play-button:hover,
-.reset-button:hover,
-.delete-button:hover {
-  background-color: #2563eb;
-  transform: translateY(-1px);
-  box-shadow: 0 4px 6px rgba(59, 130, 246, 0.3);
-}
-
-.delete-button {
-  background-color: #ef4444;
-}
-
-.delete-button:hover {
-  background-color: #dc2626;
-}
-
-.reset-button {
-  background-color: #475569;
-}
-
-.reset-button:hover {
-  background-color: #334155;
-}
-
-.reset-button:disabled {
-  background-color: #94a3b8;
-  cursor: not-allowed;
-  transform: none;
-  box-shadow: none;
-}
-
-.generate-clips-button {
-  background-color: var(--primary-color);
-  color: white;
-  border: none;
-  padding: 0.75rem 1.5rem;
-  border-radius: 8px;
-  font-weight: 500;
-  font-size: 1rem;
-  cursor: pointer;
-  transition: all 0.2s ease;
-  min-width: 200px;
-}
-
-.generate-clips-button:hover {
-  background-color: #2563eb;
-  transform: translateY(-1px);
-  box-shadow: 0 4px 6px rgba(59, 130, 246, 0.3);
-}
-
-.generate-clips-button:disabled {
-  background-color: #94a3b8;
-  cursor: not-allowed;
-  transform: none;
-  box-shadow: none;
-}
-
-.clips-table {
-  margin-top: 2rem;
-  width: 100%;
-  max-width: 800px;
-  margin-left: auto;
-  margin-right: auto;
-}
-
-table {
-  width: 100%;
-  border-collapse: collapse;
-  background: white;
-  border-radius: 8px;
-  overflow: hidden;
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
-}
-
-th,
-td {
-  padding: 12px 16px;
-  text-align: left;
-  border-bottom: 1px solid #e2e8f0;
-}
-
-th {
-  background: #f8fafc;
-  font-weight: 600;
-  color: #64748b;
-}
-
-td {
-  color: #334155;
-}
-
-tr:last-child td {
-  border-bottom: none;
-}
-
-tr:hover td {
-  background: #f8fafc;
-}
-
-.status-cell {
-  width: 150px;
-  min-width: 150px;
-}
-
-.progress-container {
-  position: relative;
-  width: 100%;
-  height: 24px;
-  background: #e2e8f0;
-  border-radius: 12px;
-  overflow: hidden;
-}
-
-.progress-bar {
-  position: absolute;
-  left: 0;
-  top: 0;
-  height: 100%;
-  background: var(--primary-color);
-  transition: width 0.2s ease;
-}
-
-.progress-text {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
-  color: white;
-  font-size: 12px;
-  font-weight: 600;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.1);
-  z-index: 1;
-}
-
-.status-text {
-  color: #64748b;
-  font-size: 14px;
-}
-
-.download-button {
-  background: var(--primary-color);
-  color: white;
-  border: none;
-  padding: 6px 12px;
-  border-radius: 6px;
-  font-size: 14px;
-  cursor: pointer;
-  transition: all 0.2s ease;
-}
-
-.download-button:hover {
-  background: #2563eb;
-}
-
-.error-container {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.error-text {
-  color: #ef4444;
-  font-size: 14px;
-}
-
-.retry-button {
-  background: #ef4444;
-  color: white;
-  border: none;
-  padding: 4px 8px;
-  border-radius: 4px;
-  font-size: 12px;
-  cursor: pointer;
-  transition: all 0.2s ease;
-}
-
-.retry-button:hover {
-  background: #dc2626;
-}
-
-.footer {
-  text-align: center;
-  padding: 1rem;
-  margin-top: 2rem;
-  color: #666;
-  font-size: 0.9rem;
-}
-
-.manual-split-note {
-  width: 100%;
-  text-align: center;
-  color: #64748b;
-  font-size: 0.85rem;
-  margin: 0.5rem 0 0 0;
-  font-style: italic;
-}
-
-/* Mobile Optimizations */
-@media (max-width: 768px) {
-  .auto-trim-container {
-    border-radius: 8px;
-  }
-
-  .video-splitter-container {
-    padding: 1rem 0.5rem;
-  }
-
-  .app-title {
-    font-size: 1.5rem;
-  }
-
-  .app-subtitle {
-    font-size: 1rem;
-    padding: 0 0.5rem;
-  }
-
-  .upload-section {
-    padding: 1.5rem;
-    margin: 0.5rem;
-  }
-
-  .video-container {
-    padding: 0.5rem;
-  }
-
-  .video-element {
-    width: 100%;
-    max-height: none;
-  }
-
-  .timeline-container {
-    padding: 1rem;
-    margin-top: 2rem;
-  }
-
-  .timeline {
-    padding: 1rem 0;
-  }
-
-  .timeline-header {
-    padding: 0;
-  }
-
-  .time-label {
-    font-size: 0.9rem;
-  }
-
-  .thumbnails-track {
-    height: 40px;
-  }
-
-  .thumbnail {
-    height: 40px;
-    width: 71px;
-    /* Maintaining 16:9 ratio */
-    transform: translateX(-35.5px);
-  }
-
-  .playhead {
-    height: calc(90% - 10px);
-    top: 5%;
-  }
-
-  .scissors-button {
-    width: 20px;
-    height: 20px;
-    right: -20px;
-  }
-
-  .scissors-icon {
-    width: 14px;
-    height: 14px;
-  }
-
-  .split-point {
-    width: 3px;
-  }
-
-  .markers {
-    display: none;
-    /* Hide time markers on mobile for cleaner look */
-  }
-
-  /* Table Responsive */
-  .clips-table {
-    margin: 1rem 0;
-    overflow-x: auto;
-  }
-
-  table {
-    min-width: 100%;
-    font-size: 0.9rem;
-  }
-
-  th,
-  td {
-    padding: 8px 12px;
-  }
-
-  .progress-container {
-    min-width: 120px;
-  }
-
-  .controls {
-    flex-wrap: wrap;
-    gap: 0.5rem;
-  }
-
-  .play-button,
-  .generate-clips-button {
-    padding: 0.5rem 1rem;
-    font-size: 0.9rem;
-  }
-
-  .play-icon {
-    width: 1.2rem;
-    height: 1.2rem;
-  }
-}
-
-/* Small phones */
-@media (max-width: 480px) {
-  .video-splitter-container {
-    padding: 1rem 0.25rem;
-  }
-
-  .app-title {
-    font-size: 1.2rem;
-  }
-
-  .app-subtitle {
-    font-size: 0.9rem;
-    padding: 0 0.25rem;
-  }
-
-  .upload-section {
-    padding: 1rem;
-    margin: 0.25rem;
-  }
-
-  .timeline-container {
-    padding: 0.5rem;
-  }
-
-  .time-label {
-    font-size: 0.8rem;
-  }
-
-  table {
-    font-size: 0.8rem;
-  }
-
-  th,
-  td {
-    padding: 6px 8px;
-  }
-}
-
-.controls-row {
-  flex-direction: column;
-  align-items: stretch;
-}
-
-.auto-trim-container {
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 0.5rem;
-  padding: 0.75rem;
-}
-
-.play-button {
-  align-self: center;
-}
-
-.play-icon,
-.reset-icon,
-.delete-icon {
-  width: 24px;
-  height: 24px;
-}
-
-.clips-table {
-  margin-top: 2rem;
-  width: 100%;
-  max-width: 800px;
-  margin-left: auto;
-  margin-right: auto;
-}
-
-table {
-  width: 100%;
-  border-collapse: collapse;
-  background: white;
-  border-radius: 8px;
-  overflow: hidden;
-  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
-}
-
-th,
-td {
-  padding: 12px 16px;
-  text-align: left;
-  border-bottom: 1px solid #e2e8f0;
-}
-
-th {
-  background: #f8fafc;
-  font-weight: 600;
-  color: #64748b;
-}
-
-td {
-  color: #334155;
-}
-
-tr:last-child td {
-  border-bottom: none;
-}
-
-tr:hover td {
-  background: #f8fafc;
-}
-
-.status-cell {
-  width: 150px;
-  min-width: 150px;
-}
-
-.progress-container {
-  position: relative;
-  width: 100%;
-  height: 24px;
-  background: #e2e8f0;
-  border-radius: 12px;
-  overflow: hidden;
-}
-
-.progress-bar {
-  position: absolute;
-  left: 0;
-  top: 0;
-  height: 100%;
-  background: var(--primary-color);
-  transition: width 0.2s ease;
-}
-
-.progress-text {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
-  color: white;
-  font-size: 12px;
-  font-weight: 600;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.1);
-  z-index: 1;
-}
-
-.status-text {
-  color: #64748b;
-  font-size: 14px;
-}
-
-.download-button {
-  background: var(--primary-color);
-  color: white;
-  border: none;
-  padding: 6px 12px;
-  border-radius: 6px;
-  font-size: 14px;
-  cursor: pointer;
-  transition: all 0.2s ease;
-}
-
-.download-button:hover {
-  background: #2563eb;
-}
-
-.error-container {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.error-text {
-  color: #ef4444;
-  font-size: 14px;
-}
-
-.retry-button {
-  background: #ef4444;
-  color: white;
-  border: none;
-  padding: 4px 8px;
-  border-radius: 4px;
-  font-size: 12px;
-  cursor: pointer;
-  transition: all 0.2s ease;
-}
-
-.retry-button:hover {
-  background: #dc2626;
-}
-
-.footer {
-  text-align: center;
-  padding: 1rem;
-  margin-top: 2rem;
-  color: #666;
-  font-size: 0.9rem;
-}
-
-.manual-split-note {
-  width: 100%;
-  text-align: center;
-  color: #64748b;
-  font-size: 0.85rem;
-  margin: 0.5rem 0 0 0;
-  font-style: italic;
-}
-.ffmpeg-status {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  padding: 8px;
-  margin: -1rem auto 1rem;
-  border-radius: 6px;
-  font-size: 0.9rem;
-  color: #64748b;
-  max-width: fit-content;
-}
-
-.ffmpeg-status .status-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background-color: #cbd5e1;
-  transition: background-color 0.3s ease;
-}
-
-.ffmpeg-status.loading .status-dot {
-  background-color: #f59e0b;
-  animation: pulse 1.5s infinite;
-}
-
-.ffmpeg-status.ready .status-dot {
-  background-color: #22c55e;
-}
-
-@keyframes pulse {
-  0% {
-    transform: scale(1);
-    opacity: 1;
-  }
-  50% {
-    transform: scale(1.2);
-    opacity: 0.7;
-  }
-  100% {
-    transform: scale(1);
-    opacity: 1;
-  }
-}
-</style>

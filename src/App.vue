@@ -3,80 +3,28 @@ import VideoUploader from './components/VideoUploader.vue'
 </script>
 
 <template>
-  <main>
-    <VideoUploader class="full-width" />
-  </main>
+  <header>
+    <div class="brand">
+      <svg viewBox="0 0 32 32" fill="none" stroke="white" stroke-width="2.1">
+        <circle cx="9" cy="9" r="3.4" />
+        <circle cx="9" cy="23" r="3.4" />
+        <path d="M12 11 25 24M12 21 25 8" stroke-linecap="round" />
+      </svg>
+      FreeVideoSplitter<span>.org</span>
+    </div>
+    <small>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <rect x="5" y="10" width="14" height="11" rx="3" />
+        <path d="M8 10V7a4 4 0 1 1 8 0v3M12 14v3" />
+      </svg>
+      Runs on your device
+    </small>
+  </header>
+  <main><VideoUploader /></main>
+  <footer>
+    <span>Free forever · No ads · No watermark</span>
+    <a href="https://github.com/abyabraham93/freevideosplitter.org" target="_blank" rel="noopener"
+      >Source on GitHub ↗</a
+    >
+  </footer>
 </template>
-
-<style>
-:root {
-  --primary-color: #3b82f6;
-  --background-color: #f8fafc;
-  --text-color: #1e293b;
-}
-
-body {
-  margin: 0;
-  padding: 0;
-  background-color: var(--background-color);
-  color: var(--text-color);
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
-}
-
-#app {
-  min-height: 100vh;
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  width: 100vw;
-}
-
-/* Mobile Optimizations */
-@media (max-width: 768px) {
-  #app {
-    padding: 0.5rem;
-  }
-  .full-width {
-    padding: 0 0.5rem;
-  }
-}
-
-@media (max-width: 480px) {
-  #app {
-    padding: 0.25rem;
-  }
-  .full-width {
-    padding: 0 0.25rem;
-  }
-}
-
-main {
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-}
-
-.full-width {
-  width: 100vw;
-  padding: 0 2rem;
-  box-sizing: border-box;
-}
-
-h1 {
-  font-weight: 600;
-  font-size: 3rem;
-  margin-bottom: 2rem;
-  text-align: center;
-  background: linear-gradient(135deg, var(--primary-color), #8b5cf6);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  background-clip: text;
-  letter-spacing: -0.5px;
-}
-
-.dot {
-  color: #8b5cf6;
-  -webkit-text-fill-color: #8b5cf6;
-}
-</style>
